@@ -884,7 +884,13 @@
         return;
       }
 
-      const decoded = decodeQrWithMultiPass(rawImageData);
+      let decoded = decodeQrWithMultiPass(rawImageData);
+
+      // A page may show a large image scaled down, so the code is too small in the screenshot.
+      // Read the same area from the image's own full-resolution pixels instead.
+      if (!decoded || !decoded.data || !decoded.data.trim()) {
+        decoded = await decodeFromUnderlyingImage(selection);
+      }
 
       if (decoded && decoded.data && decoded.data.trim().length > 0) {
         showResultToast({ success: true, text: decoded.data.trim() });
@@ -895,6 +901,102 @@
       logDebug(`Error processing selection: ${err}`);
       showResultToast({ success: false });
     }
+  }
+
+  // Longest side of a full-resolution crop; bigger crops are scaled down to keep decoding fast.
+  const MAX_FULL_RES_CROP = 2000;
+
+  /**
+   * Where an image's pixels sit inside its element box (object-fit fill, contain, cover or none,
+   * with the default centred object-position).
+   * @returns {{x: number, y: number, scaleX: number, scaleY: number}} viewport offset and CSS px per image px
+   */
+  function imageContentBox(img, rect) {
+    const natW = img.naturalWidth;
+    const natH = img.naturalHeight;
+    const fit = getComputedStyle(img).objectFit;
+    let scaleX = rect.width / natW;
+    let scaleY = rect.height / natH;
+    if (fit === 'contain' || fit === 'cover' || fit === 'none' || fit === 'scale-down') {
+      let s = fit === 'cover' ? Math.max(scaleX, scaleY) : Math.min(scaleX, scaleY);
+      if (fit === 'none' || (fit === 'scale-down' && s > 1)) s = 1;
+      scaleX = s;
+      scaleY = s;
+    }
+    return {
+      x: rect.left + (rect.width - natW * scaleX) / 2,
+      y: rect.top + (rect.height - natH * scaleY) / 2,
+      scaleX,
+      scaleY
+    };
+  }
+
+  /**
+   * Crops the selected area from the image under it, at the image's natural resolution.
+   * Only images shown smaller than their real size are tried, largest overlap first.
+   * Cross-origin images that don't allow CORS can't be read and are skipped.
+   * @param {{left: number, top: number, width: number, height: number}} selection viewport CSS px
+   */
+  async function decodeFromUnderlyingImage(selection) {
+    const selRight = selection.left + selection.width;
+    const selBottom = selection.top + selection.height;
+    const candidates = [];
+
+    for (const img of document.images) {
+      if (!img.complete || !img.naturalWidth || !img.naturalHeight) continue;
+      const rect = img.getBoundingClientRect();
+      const box = imageContentBox(img, rect);
+      if (box.scaleX >= 0.9 && box.scaleY >= 0.9) continue; // not scaled down: the screenshot already had it
+      const shownW = img.naturalWidth * box.scaleX;
+      const shownH = img.naturalHeight * box.scaleY;
+      const left = Math.max(selection.left, box.x, rect.left);
+      const top = Math.max(selection.top, box.y, rect.top);
+      const right = Math.min(selRight, box.x + shownW, rect.right);
+      const bottom = Math.min(selBottom, box.y + shownH, rect.bottom);
+      if (right - left < 8 || bottom - top < 8) continue;
+      candidates.push({ img, box, left, top, right, bottom, area: (right - left) * (bottom - top) });
+    }
+    candidates.sort((a, b) => b.area - a.area);
+
+    for (const c of candidates.slice(0, 3)) {
+      const sx = (c.left - c.box.x) / c.box.scaleX;
+      const sy = (c.top - c.box.y) / c.box.scaleY;
+      const sw = (c.right - c.left) / c.box.scaleX;
+      const sh = (c.bottom - c.top) / c.box.scaleY;
+      const shrink = Math.min(1, MAX_FULL_RES_CROP / Math.max(sw, sh));
+      const outW = Math.max(1, Math.round(sw * shrink));
+      const outH = Math.max(1, Math.round(sh * shrink));
+
+      const sources = [c.img];
+      if (c.img.currentSrc && !c.img.currentSrc.startsWith('data:')) {
+        sources.push(c.img.currentSrc); // retry with CORS, in case the page's copy is tainted
+      }
+      for (const source of sources) {
+        try {
+          let drawable = source;
+          if (typeof source === 'string') {
+            drawable = new Image();
+            drawable.crossOrigin = 'anonymous';
+            drawable.src = source;
+            await drawable.decode();
+          }
+          const canvas = document.createElement('canvas');
+          canvas.width = outW;
+          canvas.height = outH;
+          const ctx = canvas.getContext('2d', { willReadFrequently: true });
+          ctx.drawImage(drawable, sx, sy, sw, sh, 0, 0, outW, outH);
+          const decoded = decodeQrWithMultiPass(ctx.getImageData(0, 0, outW, outH));
+          if (decoded && decoded.data && decoded.data.trim()) {
+            logDebug('Decoded from the full-resolution image under the selection');
+            return decoded;
+          }
+          break; // readable but no code here: no need to fetch it again
+        } catch (err) {
+          logDebug(`Full-resolution read failed (${typeof source === 'string' ? 'CORS retry' : 'page image'}): ${err}`);
+        }
+      }
+    }
+    return null;
   }
 
   /**
