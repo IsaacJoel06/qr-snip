@@ -96,35 +96,48 @@ function isRestrictedPage(url) {
 }
 
 /**
+ * Ignores a rejected Promise from a fire-and-forget extension API call.
+ * In MV3 these calls return Promises, so a failure (e.g. "No tab with id"
+ * once the tab is closed) is not caught by a surrounding try/catch and
+ * would show up as an uncaught error on the extension's details page.
+ * @param {*} result
+ */
+function ignoreRejection(result) {
+  if (result && typeof result.catch === 'function') {
+    result.catch(() => {});
+  }
+}
+
+/**
  * Notifies the user with a friendly native notification and action badge
  * when QR Snip is triggered on a restricted page.
  * @param {object} tab
  */
 function notifyRestrictedPage(tab) {
   try {
-    api.notifications.create({
+    ignoreRejection(api.notifications.create({
       type: 'basic',
       iconUrl: 'icons/icon128.png',
       title: 'QR Snip: Cannot run on this page',
       message: 'Browser security restricts extensions from running on internal pages (like chrome:// or about:) and extension stores. Please open a regular webpage to scan QR codes.'
-    });
+    }));
   } catch (err) {
     console.warn('[QR Snip] Notification error:', err);
   }
 
   if (tab && tab.id) {
     try {
-      api.action.setBadgeText({ tabId: tab.id, text: '!' });
-      api.action.setBadgeBackgroundColor({ tabId: tab.id, color: '#f59e0b' });
-      api.action.setTitle({
+      ignoreRejection(api.action.setBadgeText({ tabId: tab.id, text: '!' }));
+      ignoreRejection(api.action.setBadgeBackgroundColor({ tabId: tab.id, color: '#f59e0b' }));
+      ignoreRejection(api.action.setTitle({
         tabId: tab.id,
         title: 'QR Snip cannot run on internal browser pages or extension stores.'
-      });
+      }));
 
       setTimeout(() => {
         try {
-          api.action.setBadgeText({ tabId: tab.id, text: '' });
-          api.action.setTitle({ tabId: tab.id, title: 'QR Snip (Alt+Shift+Q)' });
+          ignoreRejection(api.action.setBadgeText({ tabId: tab.id, text: '' }));
+          ignoreRejection(api.action.setTitle({ tabId: tab.id, title: 'QR Snip (Alt+Shift+Q)' }));
         } catch {
           // Tab may have closed
         }
